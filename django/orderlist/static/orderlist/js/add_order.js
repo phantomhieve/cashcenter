@@ -138,14 +138,30 @@ document.addEventListener('DOMContentLoaded', () => {
 		const errorContainer = document.createElement('div');
 		errorContainer.id = 'validation-error';
 		errorContainer.className = 'container';
-		errorContainer.innerHTML = `
-			<div class="alert alert-danger alert-dismissible fade show" role="alert">
-				<strong>Validation Error:</strong> ${message}
-				<button type="button" class="close" data-dismiss="alert" aria-label="Close">
-					<span aria-hidden="true">&times;</span>
-				</button>
-			</div>
-		`;
+
+		const alertDiv = document.createElement('div');
+		alertDiv.className = 'alert alert-danger alert-dismissible fade show';
+		alertDiv.setAttribute('role', 'alert');
+
+		const strongEl = document.createElement('strong');
+		strongEl.textContent = 'Validation Error: ';
+		const msgSpan = document.createElement('span');
+		msgSpan.textContent = message;
+
+		const closeBtn = document.createElement('button');
+		closeBtn.type = 'button';
+		closeBtn.className = 'close';
+		closeBtn.setAttribute('data-dismiss', 'alert');
+		closeBtn.setAttribute('aria-label', 'Close');
+		const closeSpan = document.createElement('span');
+		closeSpan.setAttribute('aria-hidden', 'true');
+		closeSpan.innerHTML = '&times;';
+		closeBtn.appendChild(closeSpan);
+
+		alertDiv.appendChild(strongEl);
+		alertDiv.appendChild(msgSpan);
+		alertDiv.appendChild(closeBtn);
+		errorContainer.appendChild(alertDiv);
 
 		// Insert at the top of the body content, before the form container
 		const formContainer = document.querySelector('.container.order-form');

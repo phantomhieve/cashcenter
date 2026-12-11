@@ -4,6 +4,7 @@ from urllib.parse import urlparse, urlunparse
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.hashers import check_password, make_password
+from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -13,26 +14,70 @@ from .models import FinancialYear
 
 logger = logging.getLogger(__name__)
 
+FY_RATE_LIMIT_MAX_ATTEMPTS = 5
+FY_RATE_LIMIT_WINDOW_SECONDS = 300
+
+
+def _client_ip(request):
+    xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if xff:
+        return xff.split(',')[0].strip()
+    return request.META.get('REMOTE_ADDR', 'unknown')
+
+
+def _rate_limit_key(request, scope='fy_pw'):
+    user_id = getattr(request.user, 'pk', None) or 'anon'
+    return f"pw_rl:{scope}:{user_id}:{_client_ip(request)}"
+
+
+def is_password_rate_limited(request, scope='fy_pw'):
+    """Return True if the user/IP has exceeded failed password attempts."""
+    return cache.get(_rate_limit_key(request, scope), 0) >= FY_RATE_LIMIT_MAX_ATTEMPTS
+
+
+def record_password_failure(request, scope='fy_pw'):
+    """Increment failed password attempt counter with a 5-minute window."""
+    key = _rate_limit_key(request, scope)
+    attempts = cache.get(key, 0) + 1
+    cache.set(key, attempts, timeout=FY_RATE_LIMIT_WINDOW_SECONDS)
+    return attempts
+
+
+def clear_password_failures(request, scope='fy_pw'):
+    """Clear failed password attempt counter on successful verification."""
+    cache.delete(_rate_limit_key(request, scope))
+
 
 def _verify_fy_password(user, password):
-    """Check the FY password against the user's profile (hashed or plain-text fallback)."""
+    """Check the FY password against the user's hashed profile password."""
+    if not password:
+        return False
     if not hasattr(user, 'profile'):
         from .models import UserProfile
         UserProfile.objects.create(user=user)
 
     stored = user.profile.financial_year_password
-    return check_password(password, stored) or password == stored
+    if not stored:
+        return False
+    return check_password(password, stored)
 
 
 @login_required
 @require_http_methods(["POST"])
 def verify_financial_password(request):
+    if is_password_rate_limited(request, scope='fy_pw'):
+        return JsonResponse(
+            {'success': False, 'message': 'Too many failed attempts. Please try again in 5 minutes.'},
+            status=429,
+        )
     try:
         data = json.loads(request.body)
         password = data.get('password')
 
         if _verify_fy_password(request.user, password):
+            clear_password_failures(request, scope='fy_pw')
             return JsonResponse({'success': True})
+        record_password_failure(request, scope='fy_pw')
         return JsonResponse({'success': False, 'message': 'Incorrect Password'})
     except Exception as e:
         logger.warning("Error verifying financial password: %s", e)
@@ -46,9 +91,13 @@ def switch_financial_year(request):
     fy_id = request.POST.get('year')
     password = request.POST.get('password')
 
-    if not _verify_fy_password(request.user, password):
+    if is_password_rate_limited(request, scope='fy_pw'):
+        messages.error(request, "Too many failed attempts. Please try again in 5 minutes.")
+    elif not _verify_fy_password(request.user, password):
+        record_password_failure(request, scope='fy_pw')
         messages.error(request, "Incorrect Financial Year Password")
     elif fy_id:
+        clear_password_failures(request, scope='fy_pw')
         try:
             fy = FinancialYear.objects.get(id=fy_id)
             request.session['financial_year_id'] = fy.id

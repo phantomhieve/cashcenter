@@ -1,20 +1,33 @@
 from user.models import UserGroup
 
+_MISSING = object()
+
 
 def getUserGroup(user):
     """
-    Get the user group for a given user.
-    
+    Get the user group for a given user (cached per-request on the user instance).
+
     Returns the UserGroup instance if the user is a primary_user or main_user,
     otherwise returns None.
     """
+    cached = getattr(user, '_cached_user_group', _MISSING)
+    if cached is not _MISSING:
+        return cached
+
+    group = None
     try:
-        return user.main_user
+        group = user.main_user
     except UserGroup.DoesNotExist:
         try:
-            return user.primary_user
+            group = user.primary_user
         except UserGroup.DoesNotExist:
-            return None
+            group = None
+
+    try:
+        user._cached_user_group = group
+    except AttributeError:
+        pass
+    return group
 
 
 def getUsersFromGroup(user):

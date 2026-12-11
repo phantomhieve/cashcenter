@@ -3,7 +3,9 @@ from django.http import HttpResponseRedirect, JsonResponse
 from django_filters.views import FilterView
 from django.views import View
 from django.contrib.auth.decorators import user_passes_test
+from django.db.models import OuterRef, Subquery
 from django.urls import reverse
+from django.views.decorators.http import require_POST
 
 from .models import RatelistData, RatelistDataHelper
 from .forms import RatelistDataFormset, RatelistForm
@@ -24,6 +26,18 @@ class RatelistListView(FilterView):
             return redirect('/')
         return super().get(*args, **kwargs)
 
+    def get_queryset(self):
+        """Annotate latest rate history fields to avoid N+1 queries."""
+        latest_rate = RatelistDataHelper.objects.filter(
+            ratelistdata=OuterRef('pk')
+        ).order_by('-id')
+        return super().get_queryset().annotate(
+            latest_s_price=Subquery(latest_rate.values('s_price')[:1]),
+            latest_s_date=Subquery(latest_rate.values('s_date')[:1]),
+            latest_p_price=Subquery(latest_rate.values('p_price')[:1]),
+            latest_p_date=Subquery(latest_rate.values('p_date')[:1]),
+        )
+
     def get_context_data(self, **kwargs):
         """Add context data."""
         context = super().get_context_data(**kwargs)
@@ -42,7 +56,7 @@ class RatelistAddView(View):
         id_ = kwargs.get('id', None)
         
         if id_:
-            ratelist = get_object_or_404(RatelistData, pk=id_)
+            ratelist = get_object_or_404(RatelistData, pk=id_, user=self.request.user)
             context['instance'] = id_
         else:
             ratelist = RatelistData(user=self.request.user)
@@ -64,7 +78,7 @@ class RatelistAddView(View):
         id_ = kwargs.get('id', None)
         
         if id_:
-            ratelist = get_object_or_404(RatelistData, pk=id_)
+            ratelist = get_object_or_404(RatelistData, pk=id_, user=self.request.user)
             context['instance'] = id_
         else:
             ratelist = RatelistData(user=self.request.user)
@@ -92,11 +106,12 @@ class RatelistAddView(View):
         redirect_url = reverse('ratelist_update', args=[id_]) if id_ else reverse('ratelist_add')
         return HttpResponseRedirect(f"{redirect_url}?invalid=true&{query.urlencode()}")
 
+@require_POST
 @user_passes_test(lambda u: u.is_staff)
 def ratelistDeleteView(request, id=None):
     """View for deleting rate list data."""
     if id:
-        instance = get_object_or_404(RatelistData, id=id)
+        instance = get_object_or_404(RatelistData, id=id, user=request.user)
         instance_id = instance.id
         instance.delete()
         return HttpResponseRedirect(reverse('ratelist_list') + f'?delete={instance_id}')

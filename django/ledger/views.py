@@ -2,8 +2,9 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django_filters.views import FilterView
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import reverse
-from django.contrib.auth.decorators import user_passes_test
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.db.models import Sum, Q
+from django.views.decorators.http import require_POST
 
 from .models import LedgerData
 from .filters import LedgerDataFilter
@@ -36,14 +37,9 @@ class LedgerListView(FilterView):
         context['selected_columns'] = selected_columns  # Pass to template
         
         if 'bill_ammount' in selected_columns:
-            # Use database aggregation instead of Python sum for better performance
-            # Check if column filter is applied (which returns values queryset)
             if self.request.GET.get('columns'):
-                # Column filter was applied, so queryset is a values queryset
-                # Create a new queryset without column filter for aggregation
-                # This ensures we get all filtered records but calculate total correctly
                 get_params = self.request.GET.copy()
-                get_params.pop('columns', None)  # Remove column filter
+                get_params.pop('columns', None)
                 base_filterset = self.filterset_class(
                     get_params,
                     queryset=self.model.objects.filter(
@@ -52,23 +48,9 @@ class LedgerListView(FilterView):
                     ),
                     request=self.request
                 )
-                base_qs = base_filterset.qs
-                # Check if base_qs is a regular queryset (not values queryset)
-                # A values queryset has '_fields' attribute, regular queryset doesn't
-                if hasattr(base_qs, 'model') and not hasattr(base_qs, '_fields'):
-                    # Regular queryset - use aggregation
-                    total = base_qs.aggregate(total=Sum('bill_ammount'))['total'] or 0
-                else:
-                    # Values queryset - calculate from the filtered queryset
-                    # But we need to get bill_ammount from the original queryset
-                    # Since queryset is already filtered, we can sum from it
-                    total = sum(
-                        ledger.get('bill_ammount', 0) or 0
-                        for ledger in queryset
-                    )
+                total = base_filterset.qs.aggregate(total=Sum('bill_ammount'))['total'] or 0
                 context['total'] = total
-            elif queryset and hasattr(queryset, 'model'):
-                # No column filter, use aggregation directly on model queryset
+            elif queryset is not None:
                 total = queryset.aggregate(total=Sum('bill_ammount'))['total'] or 0
                 context['total'] = total
         return context
@@ -126,23 +108,38 @@ def ledgerAddView(request, id=None):
     }
     return render(request, 'ledger/add_ledger.html', context)
 
+@require_POST
 @user_passes_test(lambda u: u.is_staff)
 def ledgerDeleteView(request, id=None):
     """View for deleting ledger data."""
     if id:
-        instance = get_object_or_404(LedgerData, id=id)
+        instance = get_object_or_404(LedgerData, id=id, user=request.user)
         l_r_no = instance.l_r_no
         instance.delete()
         return HttpResponseRedirect(reverse('ledger_list') + f'?lr-no={l_r_no}')
     return render(request, '404.html')
 
 
+LEDGER_AUTOCOMPLETE_FIELDS = {
+    'l_r_no',
+    'supplier',
+    'location',
+    'item',
+    'transport',
+    'bale_no',
+    'hsn_code',
+    'reciept',
+}
+
+
+@login_required
+@user_passes_test(lambda u: u.is_staff)
 def autoComplete(request):
     """Provide autocomplete suggestions for ledger fields."""
     q = request.GET.get('q')
     field = request.GET.get('field')
-    
-    if q and field:
+
+    if q and field and field in LEDGER_AUTOCOMPLETE_FIELDS:
         users = getUsersFromGroup(request.user)
         lookup = {f'{field}__icontains': q}
         queryset = (
@@ -153,6 +150,7 @@ def autoComplete(request):
             )
             .order_by(field)
             .values_list(field, flat=True)
+            .distinct()[:30]
         )
 
         unique_results = []

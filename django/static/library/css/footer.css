@@ -1,11 +1,13 @@
 @font-face {
     font-family: Ubuntu-Regular;
-    src: url('../fonts/ubuntu/Ubuntu-Regular.ttf'); 
+    src: url('../fonts/ubuntu/Ubuntu-Regular.ttf');
+    font-display: swap;
 }
   
 @font-face {
     font-family: Ubuntu-Bold;
-    src: url('../fonts/ubuntu/Ubuntu-Bold.ttf'); 
+    src: url('../fonts/ubuntu/Ubuntu-Bold.ttf');
+    font-display: swap;
 }
 
 .page-footer {

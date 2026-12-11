@@ -1,3 +1,70 @@
-from django.test import TestCase
+from datetime import date
+import json
+from django.contrib.auth.hashers import make_password
+from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.test import Client, TestCase
+from django.urls import reverse
+from .forms import FinancialPasswordChangeForm
+from .models import FinancialYear, UserProfile
+from .views import _verify_fy_password
 
-# Create your tests here.
+
+class FinancialPasswordSecurityTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(username="fyuser", password="password123", is_staff=True)
+        self.fy = FinancialYear.objects.create(start_date=date(2026, 4, 1), end_date=date(2027, 3, 31))
+        self.client = Client()
+        self.client.login(username="fyuser", password="password123")
+
+    def test_new_profile_has_empty_default_password_and_rejects_admin(self):
+        self.assertEqual(self.user.profile.financial_year_password, "")
+        self.assertFalse(_verify_fy_password(self.user, "admin"))
+        self.assertFalse(_verify_fy_password(self.user, ""))
+
+    def test_plaintext_fallback_removed(self):
+        self.user.profile.financial_year_password = "legacy_plaintext_pw"
+        self.user.profile.save()
+        self.assertFalse(_verify_fy_password(self.user, "legacy_plaintext_pw"))
+
+        self.user.profile.financial_year_password = make_password("StrongPass123")
+        self.user.profile.save()
+        self.assertTrue(_verify_fy_password(self.user, "StrongPass123"))
+        self.assertFalse(_verify_fy_password(self.user, "WrongPass"))
+
+    def test_verify_financial_password_rate_limit(self):
+        self.user.profile.financial_year_password = make_password("StrongPass123")
+        self.user.profile.save()
+        url = reverse("verify_financial_password")
+
+        for _ in range(5):
+            resp = self.client.post(
+                url,
+                data=json.dumps({"password": "wrong"}),
+                content_type="application/json",
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertFalse(resp.json()["success"])
+
+        # 6th attempt must be rate-limited
+        resp = self.client.post(
+            url,
+            data=json.dumps({"password": "StrongPass123"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 429)
+
+    def test_change_financial_password_form_enforces_min_length(self):
+        self.user.profile.financial_year_password = make_password("OldPass123")
+        self.user.profile.save()
+        form = FinancialPasswordChangeForm(
+            self.user,
+            data={
+                "old_password": "OldPass123",
+                "new_password": "short",
+                "confirm_password": "short",
+            },
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("new_password", form.errors)

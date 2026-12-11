@@ -5,14 +5,21 @@ from dataclasses import asdict
 from functools import wraps
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.core.cache import cache
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods
-from core.views import _verify_fy_password
+from core.views import (
+    _client_ip,
+    _verify_fy_password,
+    clear_password_failures,
+    is_password_rate_limited,
+    record_password_failure,
+)
 from ledger.backend import getUserGroup
 from datetime import timedelta
 from django.utils import timezone
-from .insights import compute_ledger_stats, parse_report
+from .insights import compute_ledger_stats, compute_ledger_stats_both, parse_report
 from .models import IntelligenceFeedback, IntelligenceRun
 from .pipeline.dag import MarketIntelligenceDAG
 from .translation import translate_text, translate_markdown
@@ -21,15 +28,14 @@ logger = logging.getLogger(__name__)
 
 
 SESSION_UNLOCKED_KEY = 'intelligence_admin_unlocked'
+MAX_TRANSLATE_CHARS = 2000
+ALLOWED_TRANSLATE_LANGS = {'en', 'hi'}
+TRANSLATE_RATE_LIMIT_MAX = 60
+TRANSLATE_RATE_LIMIT_WINDOW = 60
 
 
-def get_monthly_quota_status(user) -> dict:
-    """Calculate whether user has utilized their once-per-month intelligence run."""
-    last_run = IntelligenceRun.objects.filter(
-        user=user,
-        status=IntelligenceRun.Status.COMPLETED
-    ).order_by('-created_at').first()
-
+def _quota_from_last_run(last_run) -> dict:
+    """Compute monthly quota dict from an already-fetched IntelligenceRun."""
     if not last_run:
         return {
             'is_limited': False,
@@ -56,12 +62,24 @@ def get_monthly_quota_status(user) -> dict:
     }
 
 
+def get_monthly_quota_status(user) -> dict:
+    """Calculate whether user has utilized their once-per-month intelligence run."""
+    last_run = IntelligenceRun.objects.filter(
+        user=user,
+        status=IntelligenceRun.Status.COMPLETED
+    ).order_by('-created_at').first()
+    return _quota_from_last_run(last_run)
+
+
 def intelligence_admin_required(view_func):
-    """Decorator ensuring user is logged in AND has unlocked using their admin password."""
+    """Decorator ensuring user is logged in, staff, AND has unlocked using their admin password."""
     @wraps(view_func)
     def _wrapped(request: HttpRequest, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect('user_login')
+
+        if not request.user.is_staff:
+            return redirect('/')
 
         if not request.session.get(SESSION_UNLOCKED_KEY, False):
             # Save target url in session to redirect back after unlocking
@@ -73,9 +91,12 @@ def intelligence_admin_required(view_func):
 
 
 def auth_gate(request: HttpRequest) -> HttpResponse:
-    """Security Gate requiring the user's admin password before accessing intelligence."""
+    """Security Gate requiring the staff user's admin password before accessing intelligence."""
     if not request.user.is_authenticated:
         return redirect('user_login')
+
+    if not request.user.is_staff:
+        return redirect('/')
 
     if request.session.get(SESSION_UNLOCKED_KEY, False):
         next_url = request.session.pop('intelligence_next_url', None) or 'intelligence:dashboard'
@@ -83,14 +104,19 @@ def auth_gate(request: HttpRequest) -> HttpResponse:
 
     error_msg = None
     if request.method == 'POST':
-        password = request.POST.get('password', '')
-        if _verify_fy_password(request.user, password):
-            request.session[SESSION_UNLOCKED_KEY] = True
-            messages.success(request, "Admin access verified. Welcome to Market Intelligence.")
-            next_url = request.session.pop('intelligence_next_url', None) or 'intelligence:dashboard'
-            return redirect(next_url)
+        if is_password_rate_limited(request, scope='intel_pw'):
+            error_msg = "Too many failed attempts. Please try again in 5 minutes."
         else:
-            error_msg = "Incorrect Admin Password. Please try again."
+            password = request.POST.get('password', '')
+            if _verify_fy_password(request.user, password):
+                clear_password_failures(request, scope='intel_pw')
+                request.session[SESSION_UNLOCKED_KEY] = True
+                messages.success(request, "Admin access verified. Welcome to Market Intelligence.")
+                next_url = request.session.pop('intelligence_next_url', None) or 'intelligence:dashboard'
+                return redirect(next_url)
+            else:
+                record_password_failure(request, scope='intel_pw')
+                error_msg = "Incorrect Admin Password. Please try again."
 
     return render(request, 'intelligence/auth_gate.html', {
         'error_msg': error_msg,
@@ -103,12 +129,21 @@ def api_verify_password(request: HttpRequest) -> JsonResponse:
     """AJAX endpoint for validating admin password."""
     if not request.user.is_authenticated:
         return JsonResponse({'success': False, 'message': 'Authentication required'}, status=401)
+    if not request.user.is_staff:
+        return JsonResponse({'success': False, 'message': 'Staff access required'}, status=403)
+    if is_password_rate_limited(request, scope='intel_pw'):
+        return JsonResponse(
+            {'success': False, 'message': 'Too many failed attempts. Please try again in 5 minutes.'},
+            status=429,
+        )
     try:
         data = json.loads(request.body)
         password = data.get('password', '')
         if _verify_fy_password(request.user, password):
+            clear_password_failures(request, scope='intel_pw')
             request.session[SESSION_UNLOCKED_KEY] = True
             return JsonResponse({'success': True})
+        record_password_failure(request, scope='intel_pw')
         return JsonResponse({'success': False, 'message': 'Incorrect Admin Password'})
     except Exception as e:
         logger.warning("Error verifying admin password: %s", e)
@@ -138,28 +173,26 @@ def _confidence(run) -> dict:
 @intelligence_admin_required
 def dashboard(request: HttpRequest) -> HttpResponse:
     """Business-owner overview: real ledger numbers + the AI's plain-English advice."""
-    runs = IntelligenceRun.objects.filter(user=request.user)
-    latest_run = runs.first()
+    runs = list(IntelligenceRun.objects.filter(user=request.user)[:10])
+    latest_run = runs[0] if runs else None
 
     # Determine shop / seller context
     user_group = getUserGroup(request.user)
     shop_name = user_group.shop if user_group else "Cash Center"
 
-    quota = get_monthly_quota_status(request.user)
+    if latest_run and latest_run.status == IntelligenceRun.Status.COMPLETED:
+        quota = _quota_from_last_run(latest_run)
+    else:
+        quota = get_monthly_quota_status(request.user)
     current_fy = getattr(request, 'financial_year', None)
 
-    stats_en = compute_ledger_stats(request.user, current_fy, lang="en")
-    stats_hi = compute_ledger_stats(request.user, current_fy, lang="hi")
-
-    if latest_run and not latest_run.final_refined_insight_hi and latest_run.final_refined_insight:
-        latest_run.final_refined_insight_hi = translate_markdown(latest_run.final_refined_insight, "hi")
-        latest_run.save(update_fields=["final_refined_insight_hi"])
+    stats_en, stats_hi = compute_ledger_stats_both(request.user, current_fy)
 
     report = parse_report(latest_run.final_refined_insight) if latest_run else parse_report('')
     report_hi = parse_report(latest_run.final_refined_insight_hi) if (latest_run and latest_run.final_refined_insight_hi) else None
 
     return render(request, 'intelligence/dashboard.html', {
-        'runs': runs[:10],
+        'runs': runs,
         'latest_run': latest_run,
         'shop_name': shop_name,
         'location': 'Bara Bazar, Darbhanga, Bihar',
@@ -184,7 +217,10 @@ def run_analysis(request: HttpRequest) -> HttpResponse:
     source_type = request.POST.get('source_type', 'db')  # 'db' or 'raw'
     raw_payload = request.POST.get('raw_payload', '').strip()
     human_notes = request.POST.get('human_notes', '').strip()
-    force_override = request.POST.get('force_override', 'false').lower() in ('1', 'true', 'yes', 'on')
+    force_override = (
+        request.user.is_superuser
+        and request.POST.get('force_override', 'false').lower() in ('1', 'true', 'yes', 'on')
+    )
 
     # Guardrail: Limit to once a month for AI insights
     quota = get_monthly_quota_status(request.user)
@@ -279,10 +315,6 @@ def run_detail(request: HttpRequest, run_id: int) -> HttpResponse:
     else:
         run = get_object_or_404(IntelligenceRun, id=run_id, user=request.user)
 
-    if run and not run.final_refined_insight_hi and run.final_refined_insight:
-        run.final_refined_insight_hi = translate_markdown(run.final_refined_insight, "hi")
-        run.save(update_fields=["final_refined_insight_hi"])
-
     feedback_items = run.feedback_iterations.all()
 
     return render(request, 'intelligence/run_detail.html', {
@@ -344,10 +376,19 @@ def submit_feedback(request: HttpRequest, run_id: int) -> HttpResponse:
     return redirect('intelligence:run_detail', run_id=run.id)
 
 
-@login_required
+@intelligence_admin_required
 @require_http_methods(["GET", "POST"])
 def api_translate(request: HttpRequest) -> JsonResponse:
     """AJAX translation proxy for dynamic text elements on the Market Intelligence dashboard."""
+    rl_key = f"intel_tr:{request.user.pk}:{_client_ip(request)}"
+    tr_count = cache.get(rl_key, 0)
+    if tr_count >= TRANSLATE_RATE_LIMIT_MAX:
+        return JsonResponse(
+            {"success": False, "message": "Translation rate limit exceeded. Please wait a minute."},
+            status=429,
+        )
+    cache.set(rl_key, tr_count + 1, timeout=TRANSLATE_RATE_LIMIT_WINDOW)
+
     if request.method == "POST":
         try:
             data = json.loads(request.body)
@@ -358,6 +399,14 @@ def api_translate(request: HttpRequest) -> JsonResponse:
     else:
         text = request.GET.get("q", "")
         target_lang = request.GET.get("to", "hi")
+
+    if not isinstance(text, str) or len(text) > MAX_TRANSLATE_CHARS:
+        return JsonResponse(
+            {"success": False, "message": f"Text must be at most {MAX_TRANSLATE_CHARS} characters."},
+            status=400,
+        )
+    if target_lang not in ALLOWED_TRANSLATE_LANGS:
+        return JsonResponse({"success": False, "message": "Unsupported target language."}, status=400)
 
     translated = translate_text(text, target_lang=target_lang)
     return JsonResponse({"success": True, "original": text, "translated": translated})

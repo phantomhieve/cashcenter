@@ -3,8 +3,9 @@ from django_filters.views import FilterView
 from django.shortcuts import get_object_or_404
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import reverse
-from django.contrib.auth.decorators import user_passes_test
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.db.models import Sum
+from django.views.decorators.http import require_POST
 
 from .models import LedgerDataBase
 from .forms import LedgerDataForm
@@ -28,31 +29,17 @@ class LedgerBaseListView(FilterView):
         filterset = context['filter']
         queryset = filterset.qs
         
-        # Use database aggregation instead of Python sum for better performance
-        # Check if column filter is applied (which returns values queryset)
         if self.request.GET.get('columns'):
-            # Column filter was applied, so queryset is a values queryset
-            # Create a new queryset without column filter for aggregation
             get_params = self.request.GET.copy()
-            get_params.pop('columns', None)  # Remove column filter
+            get_params.pop('columns', None)
             base_filterset = self.filterset_class(
                 get_params,
                 queryset=self.model.objects.filter(user__in=getUsersFromGroup(self.request.user)),
                 request=self.request
             )
-            base_qs = base_filterset.qs
-            # Check if base_qs is still a values queryset (from other filters)
-            if hasattr(base_qs, 'model') and not hasattr(base_qs, '_fields'):
-                total = base_qs.aggregate(total=Sum('bill_ammount'))['total'] or 0
-            else:
-                # Fallback: calculate from values queryset in Python
-                total = sum(
-                    ledger.get('bill_ammount', 0) or 0
-                    for ledger in queryset
-                )
+            total = base_filterset.qs.aggregate(total=Sum('bill_ammount'))['total'] or 0
             context['total'] = total
-        elif queryset and hasattr(queryset, 'model'):
-            # No column filter, use aggregation directly on model queryset
+        elif queryset is not None:
             total = queryset.aggregate(total=Sum('bill_ammount'))['total'] or 0
             context['total'] = total
         return context
@@ -122,37 +109,59 @@ def ledgerAddView(request, id=None):
     return render(request, 'ledger_base/add_ledger_base.html', context)
 
 
+@require_POST
 @user_passes_test(lambda u: u.is_staff)
 def ledgerDeleteView(request, id=None):
     """View for deleting ledger base data."""
     if id:
-        instance = get_object_or_404(LedgerDataBase, id=id)
+        instance = get_object_or_404(
+            LedgerDataBase,
+            id=id,
+            user__in=getUsersFromGroup(request.user),
+        )
         l_r_no = instance.l_r_no
         instance.delete()
         return HttpResponseRedirect(reverse('ledger_base_list') + f'?lr-no={l_r_no}')
     return render(request, '404.html')
 
 
+@require_POST
 @user_passes_test(lambda u: u.is_staff)
 def approveView(request, id=None):
     """View for approving ledger base entries."""
     if id:
-        instance = get_object_or_404(LedgerDataBase, id=id)
-        if instance.user in getUsersFromGroup(request.user):
-            new_instance = makeInstance(instance, request)
-            new_instance.save()
-            l_r_no = instance.l_r_no
-            instance.delete()
-            return HttpResponseRedirect(reverse('ledger_base_list') + f'?approve={l_r_no}')
+        instance = get_object_or_404(
+            LedgerDataBase,
+            id=id,
+            user__in=getUsersFromGroup(request.user),
+        )
+        new_instance = makeInstance(instance, request)
+        new_instance.save()
+        l_r_no = instance.l_r_no
+        instance.delete()
+        return HttpResponseRedirect(reverse('ledger_base_list') + f'?approve={l_r_no}')
     return render(request, '404.html')
 
 
+LEDGER_BASE_AUTOCOMPLETE_FIELDS = {
+    'l_r_no',
+    'supplier',
+    'location',
+    'item',
+    'transport',
+    'bale_no',
+    'hsn_code',
+    'reciept',
+}
+
+
+@login_required
 def autoComplete(request):
     """Provide autocomplete suggestions for ledger base fields."""
     q = request.GET.get('q')
     field = request.GET.get('field')
-    
-    if q and field:
+
+    if q and field and field in LEDGER_BASE_AUTOCOMPLETE_FIELDS:
         users = getUsersFromGroup(request.user)
         lookup = {f'{field}__icontains': q}
         
