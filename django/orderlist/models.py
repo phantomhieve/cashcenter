@@ -64,6 +64,8 @@ class Order(models.Model):
     @property
     def fulfilled_parcels(self) -> int:
         """Calculate total fulfilled parcels."""
+        if hasattr(self, 'fulfilled_parcels_total'):
+            return self.fulfilled_parcels_total or 0
         # Use aggregation instead of fetching all fulfillments
         return self.fulfillments.aggregate(total=Sum('quantity'))['total'] or 0
 

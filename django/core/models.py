@@ -35,7 +35,12 @@ class UserFinancialYear(models.Model):
 class UserProfile(models.Model):
     """Extended user profile for additional settings."""
     user = models.OneToOneField('auth.User', on_delete=models.CASCADE, related_name='profile')
-    financial_year_password = models.CharField(max_length=128, default='admin', help_text="Password required to switch financial year")
+    financial_year_password = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        help_text="Hashed password required to switch financial year"
+    )
 
     def __str__(self):
         return f"Profile for {self.user.username}"

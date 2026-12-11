@@ -151,7 +151,10 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="form-control btn btn-secondary" data-dismiss="modal">Close</button>
-                <a href="{% url 'ledger_base_delete' id=instance %}" class="form-control btn btn-danger ">Delete</a>
+                <form method="post" action="{% url 'ledger_base_delete' id=instance %}" class="w-100 m-0">
+                    {% csrf_token %}
+                    <button type="submit" class="form-control btn btn-danger">Delete</button>
+                </form>
             </div>
             </div>
         </div>
@@ -172,7 +175,10 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="form-control btn btn-secondary" data-dismiss="modal">Close</button>
-                <a href="{% url 'ledger_base_approve' id=instance %}" class="form-control btn btn-success ">Approve</a>
+                <form method="post" action="{% url 'ledger_base_approve' id=instance %}" class="w-100 m-0">
+                    {% csrf_token %}
+                    <button type="submit" class="form-control btn btn-success">Approve</button>
+                </form>
             </div>
             </div>
         </div>
