@@ -320,6 +320,7 @@ class ReportParsingTests(TestCase):
 
 class DashboardUxTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = Client()
         self.user = User.objects.create_user(username="shopowner", password="password123", is_staff=True)
         if not hasattr(self.user, "profile"):
