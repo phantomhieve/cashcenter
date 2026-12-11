@@ -15,8 +15,10 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from django.db.models import Count, F, Q, Sum
+from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
 from ledger.models import LedgerData
@@ -76,33 +78,39 @@ HINDI_MONTH_ABBR = {
 }
 
 
-def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None, lang: str = "en") -> Dict[str, Any]:
-    """Real, display-ready numbers from the ledger in English or Hindi. Safe on an empty ledger."""
+def _aggregate_ledger_data(user, financial_year=None, today: Optional[date] = None) -> Optional[Dict[str, Any]]:
+    """Run SQL aggregations once and return raw metrics for formatting in any language."""
     today = today or timezone.localdate()
-    rows = list(_ledger_queryset(user, financial_year))
+    qs = _ledger_queryset(user, financial_year)
 
-    stats: Dict[str, Any] = {
-        "has_data": bool(rows),
-        "count": len(rows),
-        "kpis": [],
-        "flags": [],
-        "chart": {"months": [], "month_values": [], "supplier_labels": [], "supplier_values": []},
-        "fabrics": [],
-    }
-    if not rows:
-        return stats
+    agg = qs.aggregate(
+        count=Count('id'),
+        total=Sum('bill_ammount'),
+        freight=Sum('frieght'),
+        bales=Sum('no_of_bale'),
+        metres=Sum('pcs_mtr'),
+    )
+    count = agg['count'] or 0
+    if not count:
+        return None
 
-    total = sum(r.bill_ammount or 0 for r in rows)
-    freight = sum(r.frieght or 0 for r in rows)
-    bales = sum(r.no_of_bale or 0 for r in rows)
-    metres = sum(r.pcs_mtr or 0 for r in rows)
-    freight_pct = _pct(freight, total)
+    total = float(agg['total'] or 0)
+    freight = float(agg['freight'] or 0)
+    bales = int(agg['bales'] or 0)
+    metres = float(agg['metres'] or 0)
 
-    # ---- monthly purchases: continuous month axis (empty months show as 0) ----
+    # Monthly purchases via SQL TruncMonth
     monthly: Dict[tuple, float] = defaultdict(float)
-    for r in rows:
-        if r.l_r_date:
-            monthly[(r.l_r_date.year, r.l_r_date.month)] += r.bill_ammount or 0
+    for row in (
+        qs.filter(l_r_date__isnull=False)
+        .annotate(month=TruncMonth('l_r_date'))
+        .values('month')
+        .annotate(bill=Sum('bill_ammount'))
+    ):
+        m_dt = row['month']
+        if m_dt:
+            monthly[(m_dt.year, m_dt.month)] += float(row['bill'] or 0)
+
     months: List[tuple] = []
     if monthly:
         y, m = min(monthly)
@@ -111,6 +119,88 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
             months.append((y, m))
             y, m = (y + 1, 1) if m == 12 else (y, m + 1)
         months = months[-12:]
+
+    # In-transit consignments (only un-delivered/pending rows)
+    in_transit = list(
+        qs.filter(Q(status=False) | Q(delivery__isnull=True)).values(
+            'l_r_no', 'supplier', 'l_r_date', 'bill_ammount'
+        )
+    )
+    transit_value = sum(float(r['bill_ammount'] or 0) for r in in_transit)
+
+    # Delivery durations (only date pairs)
+    durations = [
+        (delivery_dt - lr_dt).days
+        for lr_dt, delivery_dt in qs.filter(
+            delivery__isnull=False,
+            l_r_date__isnull=False,
+            delivery__gte=F('l_r_date'),
+        ).values_list('l_r_date', 'delivery')
+    ]
+
+    # Suppliers via SQL GROUP BY
+    by_supplier: Dict[str, Dict[str, float]] = defaultdict(lambda: {"bill": 0.0, "freight": 0.0})
+    for row in qs.values('supplier').annotate(bill=Sum('bill_ammount'), freight=Sum('frieght')):
+        name = (row['supplier'] or "Unnamed supplier").strip()
+        by_supplier[name]["bill"] += float(row['bill'] or 0)
+        by_supplier[name]["freight"] += float(row['freight'] or 0)
+
+    # Fabrics via SQL GROUP BY
+    by_item: Dict[str, float] = defaultdict(float)
+    for row in qs.values('item').annotate(bill=Sum('bill_ammount')):
+        by_item[_short((row['item'] or "Unlabelled fabric"), 46)] += float(row['bill'] or 0)
+
+    return {
+        "today": today,
+        "count": count,
+        "total": total,
+        "freight": freight,
+        "bales": bales,
+        "metres": metres,
+        "monthly": monthly,
+        "months": months,
+        "in_transit": in_transit,
+        "transit_value": transit_value,
+        "durations": durations,
+        "by_supplier": by_supplier,
+        "by_item": by_item,
+    }
+
+
+def _format_ledger_stats(raw: Optional[Dict[str, Any]], lang: str = "en") -> Dict[str, Any]:
+    """Format pre-aggregated ledger metrics into English or Hindi view models."""
+    if not raw:
+        return {
+            "has_data": False,
+            "count": 0,
+            "kpis": [],
+            "flags": [],
+            "chart": {"months": [], "month_values": [], "supplier_labels": [], "supplier_values": []},
+            "fabrics": [],
+        }
+
+    today = raw["today"]
+    total = raw["total"]
+    freight = raw["freight"]
+    bales = raw["bales"]
+    metres = raw["metres"]
+    monthly = raw["monthly"]
+    months = raw["months"]
+    in_transit = raw["in_transit"]
+    transit_value = raw["transit_value"]
+    durations = raw["durations"]
+    by_supplier = raw["by_supplier"]
+    by_item = raw["by_item"]
+
+    stats: Dict[str, Any] = {
+        "has_data": True,
+        "count": raw["count"],
+        "kpis": [],
+        "flags": [],
+        "chart": {"months": [], "month_values": [], "supplier_labels": [], "supplier_values": []},
+        "fabrics": [],
+    }
+    freight_pct = _pct(freight, total)
 
     if lang == "hi":
         month_labels = [
@@ -143,22 +233,9 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
                     f"vs {date(*prev_k, 1).strftime('%b')}"
                 )
 
-    # ---- transit & delivery speed ----
-    in_transit = [r for r in rows if (not r.status) or not r.delivery]
-    transit_value = sum(r.bill_ammount or 0 for r in in_transit)
-    durations = [
-        (r.delivery - r.l_r_date).days
-        for r in rows
-        if r.delivery and r.l_r_date and r.delivery >= r.l_r_date
-    ]
     avg_days = round(sum(durations) / len(durations), 1) if durations else None
 
     # ---- suppliers ----
-    by_supplier: Dict[str, Dict[str, float]] = defaultdict(lambda: {"bill": 0.0, "freight": 0.0})
-    for r in rows:
-        name = (r.supplier or "Unnamed supplier").strip()
-        by_supplier[name]["bill"] += r.bill_ammount or 0
-        by_supplier[name]["freight"] += r.frieght or 0
     ranked = sorted(by_supplier.items(), key=lambda kv: kv[1]["bill"], reverse=True)
     top_name, top_vals = ranked[0]
     top_share = _pct(top_vals["bill"], total)
@@ -172,9 +249,6 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
         values.append(round(other, 2))
 
     # ---- top fabrics by spend ----
-    by_item: Dict[str, float] = defaultdict(float)
-    for r in rows:
-        by_item[_short((r.item or "Unlabelled fabric"), 46)] += r.bill_ammount or 0
     item_ranked = sorted(by_item.items(), key=lambda kv: kv[1], reverse=True)
     top_item_val = item_ranked[0][1] or 1
     fabrics = [
@@ -220,7 +294,7 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
                 "sub": f"{format_inr(transit_value)} मूल्य का" if in_transit else "सभी माल दुकान पर पहुंच चुका है",
                 "trend": "flat",
                 "tone": "warn" if any(
-                    r.l_r_date and (today - r.l_r_date).days > TRANSIT_WARN_DAYS for r in in_transit
+                    r['l_r_date'] and (today - r['l_r_date']).days > TRANSIT_WARN_DAYS for r in in_transit
                 ) else "neutral",
                 "hint": "वे चालान जिनका बिल बन चुका है पर डिलीवरी अभी नहीं हुई। माल आने तक पूंजी फंसी रहती है।",
                 "spark": [],
@@ -291,7 +365,7 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
                 "sub": f"worth {format_inr(transit_value)}" if in_transit else "Everything has arrived",
                 "trend": "flat",
                 "tone": "warn" if any(
-                    r.l_r_date and (today - r.l_r_date).days > TRANSIT_WARN_DAYS for r in in_transit
+                    r['l_r_date'] and (today - r['l_r_date']).days > TRANSIT_WARN_DAYS for r in in_transit
                 ) else "neutral",
                 "hint": "Consignments with a bill but no delivery date yet. Your money is tied up until they arrive.",
                 "spark": [],
@@ -334,20 +408,20 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
     # ---- "Things to watch" ----
     flags: List[Dict[str, str]] = []
     stuck = sorted(
-        (r for r in in_transit if r.l_r_date and (today - r.l_r_date).days > TRANSIT_WARN_DAYS),
-        key=lambda r: r.l_r_date,
+        (r for r in in_transit if r['l_r_date'] and (today - r['l_r_date']).days > TRANSIT_WARN_DAYS),
+        key=lambda r: r['l_r_date'],
     )
     if stuck:
         oldest = stuck[0]
-        days_stuck = (today - oldest.l_r_date).days
-        stuck_val = format_inr(sum(r.bill_ammount or 0 for r in stuck))
+        days_stuck = (today - oldest['l_r_date']).days
+        stuck_val = format_inr(sum(float(r['bill_ammount'] or 0) for r in stuck))
         if lang == "hi":
             flags.append({
                 "level": "warn",
                 "icon": "fa-triangle-exclamation",
                 "title": f"{TRANSIT_WARN_DAYS} दिनों से अधिक समय से रास्ते में {len(stuck)} खेप",
                 "detail": (
-                    f"सबसे पुराना L/R {oldest.l_r_no} ({oldest.supplier or 'सप्लायर'}, {days_stuck} दिन) से है। "
+                    f"सबसे पुराना L/R {oldest['l_r_no']} ({oldest['supplier'] or 'सप्लायर'}, {days_stuck} दिन) से है। "
                     f"{stuck_val} का माल अभी तक दुकान नहीं पहुंचा है।"
                 ),
             })
@@ -357,7 +431,7 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
                 "icon": "fa-triangle-exclamation",
                 "title": f"{len(stuck)} consignment{'s' if len(stuck) > 1 else ''} on the road for over {TRANSIT_WARN_DAYS} days",
                 "detail": (
-                    f"Oldest is L/R {oldest.l_r_no} from {oldest.supplier or 'a supplier'} "
+                    f"Oldest is L/R {oldest['l_r_no']} from {oldest['supplier'] or 'a supplier'} "
                     f"({days_stuck} days). "
                     f"{stuck_val} of stock is not yet in your shop."
                 ),
@@ -409,6 +483,20 @@ def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None
     }
     stats["fabrics"] = fabrics
     return stats
+
+
+def compute_ledger_stats(user, financial_year=None, today: Optional[date] = None, lang: str = "en") -> Dict[str, Any]:
+    """Real, display-ready numbers from the ledger in English or Hindi. Safe on an empty ledger."""
+    raw = _aggregate_ledger_data(user, financial_year, today=today)
+    return _format_ledger_stats(raw, lang=lang)
+
+
+def compute_ledger_stats_both(
+    user, financial_year=None, today: Optional[date] = None
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Compute English and Hindi ledger stats from a single SQL aggregation pass."""
+    raw = _aggregate_ledger_data(user, financial_year, today=today)
+    return _format_ledger_stats(raw, lang="en"), _format_ledger_stats(raw, lang="hi")
 
 
 # --------------------------------------------------------------------------- #

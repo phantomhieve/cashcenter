@@ -1,6 +1,8 @@
 import json
 from datetime import date, timedelta
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -67,10 +69,10 @@ class DAGWorkflowTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username="testadmin", password="password123")
         if hasattr(self.user, 'profile'):
-            self.user.profile.financial_year_password = "test_admin_pwd"
+            self.user.profile.financial_year_password = make_password("test_admin_pwd")
             self.user.profile.save()
         else:
-            UserProfile.objects.create(user=self.user, financial_year_password="test_admin_pwd")
+            UserProfile.objects.create(user=self.user, financial_year_password=make_password("test_admin_pwd"))
 
     def test_dag_execution(self):
         dag = MarketIntelligenceDAG()
@@ -91,13 +93,14 @@ class DAGWorkflowTests(TestCase):
 
 class IntelligenceViewsSecurityTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = Client()
         self.user = User.objects.create_user(username="shopowner", password="password123", is_staff=True)
         # Profile created by signal or manually
         if not hasattr(self.user, 'profile'):
-            UserProfile.objects.create(user=self.user, financial_year_password="admin_secret_pass")
+            UserProfile.objects.create(user=self.user, financial_year_password=make_password("admin_secret_pass"))
         else:
-            self.user.profile.financial_year_password = "admin_secret_pass"
+            self.user.profile.financial_year_password = make_password("admin_secret_pass")
             self.user.profile.save()
 
     def test_dashboard_redirects_unauthenticated(self):
@@ -163,14 +166,49 @@ class IntelligenceViewsSecurityTests(TestCase):
         self.assertContains(post_resp2, "once every 30 days")
         self.assertEqual(IntelligenceRun.objects.filter(user=self.user).count(), 1)
 
-        # Third run WITH force_override succeeds
+        # Third run WITH force_override by non-superuser is still blocked
         post_resp3 = self.client.post(reverse('intelligence:run_analysis'), {
             'source_type': 'raw',
             'raw_payload': 'Cotton 60s Cambric - 10 parcels - Rs 45000 - Radha Krishna Textiles',
             'force_override': 'true',
         })
         self.assertEqual(post_resp3.status_code, 302)
+        self.assertEqual(IntelligenceRun.objects.filter(user=self.user).count(), 1)
+
+        # Superuser WITH force_override succeeds
+        self.user.is_superuser = True
+        self.user.save()
+        post_resp4 = self.client.post(reverse('intelligence:run_analysis'), {
+            'source_type': 'raw',
+            'raw_payload': 'Cotton 60s Cambric - 10 parcels - Rs 45000 - Radha Krishna Textiles',
+            'force_override': 'true',
+        })
+        self.assertEqual(post_resp4.status_code, 302)
         self.assertEqual(IntelligenceRun.objects.filter(user=self.user).count(), 2)
+
+    def test_non_staff_cannot_access_intelligence(self):
+        non_staff = User.objects.create_user(username="regular", password="password123", is_staff=False)
+        non_staff.profile.financial_year_password = make_password("admin_secret_pass")
+        non_staff.profile.save()
+        self.client.login(username="regular", password="password123")
+        self.assertEqual(self.client.get(reverse('intelligence:dashboard')).status_code, 302)
+        self.assertEqual(self.client.post(reverse('intelligence:auth_gate'), {'password': 'admin_secret_pass'}).status_code, 302)
+        self.assertEqual(
+            self.client.post(
+                reverse('intelligence:api_verify_password'),
+                data=json.dumps({'password': 'admin_secret_pass'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+    def test_auth_gate_rate_limit(self):
+        self.client.login(username="shopowner", password="password123")
+        for _ in range(5):
+            self.client.post(reverse('intelligence:auth_gate'), {'password': 'wrong'})
+        resp = self.client.post(reverse('intelligence:auth_gate'), {'password': 'admin_secret_pass'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Too many failed attempts")
 
 
 class LedgerStatsTests(TestCase):
@@ -285,9 +323,9 @@ class DashboardUxTests(TestCase):
         self.client = Client()
         self.user = User.objects.create_user(username="shopowner", password="password123", is_staff=True)
         if not hasattr(self.user, "profile"):
-            UserProfile.objects.create(user=self.user, financial_year_password="pw_admin")
+            UserProfile.objects.create(user=self.user, financial_year_password=make_password("pw_admin"))
         else:
-            self.user.profile.financial_year_password = "pw_admin"
+            self.user.profile.financial_year_password = make_password("pw_admin")
             self.user.profile.save()
         today = timezone.localdate()
         self.fy = FinancialYear.objects.create(
@@ -348,7 +386,7 @@ class DashboardUxTests(TestCase):
 class CronCommandTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username="cronuser", password="password123")
-        self.user.profile.financial_year_password = "admin"
+        self.user.profile.financial_year_password = make_password("admin")
         self.user.profile.save()
         self.fy = FinancialYear.objects.create(start_date="2025-04-01", end_date="2026-03-31")
         LedgerData.objects.create(
@@ -399,8 +437,9 @@ class CronCommandTests(TestCase):
 
 class BilingualTranslationTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user(username="bilingual_user", password="password123")
-        self.user.profile.financial_year_password = "admin"
+        cache.clear()
+        self.user = User.objects.create_user(username="bilingual_user", password="password123", is_staff=True)
+        self.user.profile.financial_year_password = make_password("admin")
         self.user.profile.save()
         self.fy = FinancialYear.objects.create(start_date="2025-04-01", end_date="2026-03-31")
         LedgerData.objects.create(
@@ -452,11 +491,25 @@ class BilingualTranslationTests(TestCase):
     def test_api_translate_endpoint(self):
         client = Client()
         client.login(username="bilingual_user", password="password123")
+        session = client.session
+        session['intelligence_admin_unlocked'] = True
+        session.save()
+
         resp = client.get(reverse('intelligence:api_translate') + '?q=Hello&to=hi')
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data.get("success"))
         self.assertIn("translated", data)
+
+        # Reject oversized payload and unsupported language
+        too_long = client.post(
+            reverse('intelligence:api_translate'),
+            data=json.dumps({"text": "a" * 2001, "target_lang": "hi"}),
+            content_type="application/json",
+        )
+        self.assertEqual(too_long.status_code, 400)
+        bad_lang = client.get(reverse('intelligence:api_translate') + '?q=Hello&to=fr')
+        self.assertEqual(bad_lang.status_code, 400)
 
 
 

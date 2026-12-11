@@ -550,7 +550,10 @@ Add Order
 				</div>
 				<div class="modal-footer">
 					<button type="button" class="form-control btn btn-secondary" data-dismiss="modal">Close</button>
-					<a href="{% url 'order_delete' id=instance %}" class="form-control btn btn-danger">Delete Order</a>
+					<form method="post" action="{% url 'order_delete' id=instance %}" class="w-100 m-0">
+						{% csrf_token %}
+						<button type="submit" class="form-control btn btn-danger">Delete Order</button>
+					</form>
 				</div>
 			</div>
 		</div>

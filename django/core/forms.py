@@ -8,11 +8,13 @@ class FinancialPasswordChangeForm(forms.Form):
     )
     new_password = forms.CharField(
         label="New Password",
+        min_length=8,
         widget=forms.PasswordInput(attrs={'class': 'form-control', 'placeholder': 'Enter new password'}),
         help_text="Required. 8 characters min."
     )
     confirm_password = forms.CharField(
         label="Confirm New Password",
+        min_length=8,
         widget=forms.PasswordInput(attrs={'class': 'form-control', 'placeholder': 'Confirm new password'})
     )
 
@@ -23,12 +25,11 @@ class FinancialPasswordChangeForm(forms.Form):
     def clean_old_password(self):
         old_password = self.cleaned_data.get('old_password')
         if not hasattr(self.user, 'profile'):
-             raise forms.ValidationError("User profile missing.")
-        
+            raise forms.ValidationError("User profile missing.")
+
         current_password_hash = self.user.profile.financial_year_password
-        
-        # Check against hash OR plain text (for legacy 'admin' default)
-        if not check_password(old_password, current_password_hash) and old_password != current_password_hash:
+
+        if not current_password_hash or not check_password(old_password, current_password_hash):
             raise forms.ValidationError("Incorrect current password.")
         return old_password
 

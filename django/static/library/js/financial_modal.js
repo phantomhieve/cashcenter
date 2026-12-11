@@ -26,7 +26,7 @@ function openFyModal(yearId, yearName) {
     el.mode.val('switch_year');
     el.form.off('submit').on('submit', function() { return true; }); // Default submit
     el.title.text('Switch Financial Year');
-    el.msg.html('Enter password to switch to <b>' + yearName + '</b>');
+    el.msg.empty().append(document.createTextNode('Enter password to switch to ')).append($('<b>').text(yearName));
     el.btn.text('Switch Year');
     
     $('#fyTargetInput').val(yearId);

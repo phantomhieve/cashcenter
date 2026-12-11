@@ -1,8 +1,11 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.views.generic import ListView
 from django_filters.views import FilterView
-from django.contrib.auth.decorators import user_passes_test
+from django.contrib.auth.decorators import login_required, user_passes_test
+from django.db.models import Sum
+from django.db.models.functions import Coalesce
 from django.http import HttpResponseRedirect, JsonResponse
+from django.views.decorators.http import require_POST
 from django.urls import reverse
 from ledger.backend import getUsersFromGroup
 
@@ -44,7 +47,9 @@ class OrderListView(FilterView):
         if not has_filters:
             queryset = queryset.filter(fulfilment_status=Order.FulfilmentStatus.PENDING)
         
-        return queryset.order_by('-order_date')
+        return queryset.annotate(
+            fulfilled_parcels_total=Coalesce(Sum('fulfillments__quantity'), 0)
+        ).order_by('-order_date')
 
 
 @user_passes_test(lambda u: u.is_staff)
@@ -99,16 +104,18 @@ def orderAddView(request, id=None):
     )
 
 
+@require_POST
 @user_passes_test(lambda u: u.is_staff)
 def orderDeleteView(request, id=None):
     """View for deleting orders."""
     if id:
-        instance = get_object_or_404(Order, id=id)
+        instance = get_object_or_404(Order, id=id, user=request.user)
         order_number = instance.order_number
         instance.delete()
         return HttpResponseRedirect(reverse('order_list') + f'?order-no={order_number}')
     return render(request, '404.html')
 
+@login_required
 @user_passes_test(lambda u: u.is_staff)
 def autocompleteView(request):
     """View for autocomplete suggestions."""
@@ -128,7 +135,7 @@ def autocompleteView(request):
         **{f"{field}__icontains": query},
         user__in=users,
         financial_year=getattr(request, 'financial_year', None)
-    ).order_by(field).values_list(field, flat=True)
+    ).order_by(field).values_list(field, flat=True).distinct()[:30]
 
     unique_results = []
     seen = set()

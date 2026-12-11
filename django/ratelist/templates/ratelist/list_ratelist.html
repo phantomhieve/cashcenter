@@ -238,10 +238,10 @@ Rate List
                     <td>{{ratelist.category|default_if_none:"-"}}</td>
                     <td>{{ratelist.item|default_if_none:"-"}}</td>
                     <td>{{ratelist.company|default_if_none:"-"}}</td>
-                    <td class="numeric-cell">{{ratelist.rate.last.s_price|format_numeric|default_if_none:"-"}}</td>
-                    <td>{{ratelist.rate.last.s_date|default_if_none:"-"}}</td>
-                    <td class="numeric-cell">{{ratelist.rate.last.p_price|format_numeric|default_if_none:"-"}}</td>
-                    <td>{{ratelist.rate.last.p_date|default_if_none:"-"}}</td>
+                    <td class="numeric-cell">{{ratelist.latest_s_price|format_numeric|default_if_none:"-"}}</td>
+                    <td>{{ratelist.latest_s_date|default_if_none:"-"}}</td>
+                    <td class="numeric-cell">{{ratelist.latest_p_price|format_numeric|default_if_none:"-"}}</td>
+                    <td>{{ratelist.latest_p_date|default_if_none:"-"}}</td>
                     <td class="numeric-cell">{{ratelist.quantity|default_if_none:"-"}}</td>
                 </tr>
                 {% empty %}
