@@ -211,7 +211,7 @@ STORAGES = {
 
 # Performance optimizations
 if not DEBUG:
-    STORAGES["staticfiles"]["BACKEND"] = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+    STORAGES["staticfiles"]["BACKEND"] = "whitenoise.storage.CompressedStaticFilesStorage"
     # Enable template caching in production
     # When loaders is defined, APP_DIRS must be False
     TEMPLATES[0]['APP_DIRS'] = False
