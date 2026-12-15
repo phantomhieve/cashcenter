@@ -39,6 +39,9 @@
     <script src="{% static 'library/vendor/bootstrap/js/bootstrap-autocomplete.js' %}"></script>
     <script src="{% static 'library/js/financial_modal.js' %}" defer></script>
     <script src="{% static 'library/js/navbar.js' %}" defer></script>
+    {% if request.user.is_authenticated %}
+    <script id="perf-beacon-script" src="{% static 'library/js/perf_beacon.js' %}" data-url="{% url 'perf_beacon' %}" data-csrf="{{ csrf_token }}" defer></script>
+    {% endif %}
     <!--===============================================================================================-->
     {% block script %}
     {% endblock script %}
