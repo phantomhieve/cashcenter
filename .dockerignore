@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+*.pyo
+.env
+.env.*
+django/.env
+django/.env.*
+django/staticfiles
+scripts
+.agents
+.codegraph

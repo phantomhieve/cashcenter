@@ -18,9 +18,11 @@ from django.urls import path, include, re_path
 from django.views.generic import RedirectView
 from django.conf.urls.static import static
 from django.contrib.auth.decorators import login_required
-from . import settings
+from . import health, settings
 
 urlpatterns = [
+    path('healthz', health.healthz, name='healthz'),
+    path('readyz', health.readyz, name='readyz'),
     path('', RedirectView.as_view(pattern_name='user_login', permanent=True)),
     path('admin/', admin.site.urls),
     path('ledger/', include('ledger.urls')),

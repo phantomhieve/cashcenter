@@ -51,6 +51,7 @@ else:
         '127.0.0.1',
         'localhost',
         'testserver',
+        'cashcenter.phantomhive.in',
         'phantomhive.in',
         'www.phantomhive.in',
     ]
@@ -63,6 +64,7 @@ if _csrf_origins:
     CSRF_TRUSTED_ORIGINS = [o.strip() for o in _csrf_origins.split(',') if o.strip()]
 else:
     CSRF_TRUSTED_ORIGINS = [
+        'https://cashcenter.phantomhive.in',
         'https://phantomhive.in',
         'https://www.phantomhive.in',
         'http://localhost:8000',
@@ -135,6 +137,12 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/3.0/ref/settings/#databases
 
+_db_options = {
+    'connect_timeout': 10,
+}
+if os.environ.get('DB_SSLMODE'):
+    _db_options['sslmode'] = os.environ['DB_SSLMODE']
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
@@ -143,10 +151,9 @@ DATABASES = {
         'PASSWORD': os.environ.get('DB_PASSWORD', ''),
         'HOST': os.environ.get('DB_HOST', 'localhost'),
         'PORT': os.environ.get('DB_PORT', '5432'),
-        'CONN_MAX_AGE': 600,  # Connection pooling: reuse connections for 10 minutes
-        'OPTIONS': {
-            'connect_timeout': 10,
-        },
+        'CONN_MAX_AGE': int(os.environ.get('DB_CONN_MAX_AGE', '600')),
+        'CONN_HEALTH_CHECKS': True,
+        'OPTIONS': _db_options,
     }
 }
 

@@ -1,0 +1,75 @@
+name: Build and Deploy to Homelab k3s
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: cashcenter-k8s-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/phantomhieve/cashcenter
+
+jobs:
+  build:
+    name: Check, Build & Push to GHCR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Compute immutable image tag
+        id: meta
+        run: echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Python syntax & Django system check
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r requirements.txt
+          cd django
+          SECRET_KEY=ci-check-only DEBUG=True python manage.py check --fail-level ERROR
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Roll Out on Homelab k3s
+    needs: build
+    runs-on: [self-hosted, homelab-k8s, cashcenter]
+    steps:
+      - name: Roll out new immutable image to cashcenter Deployment
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}:${{ needs.build.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          kubectl -n cashcenter set image deployment/cashcenter cashcenter="${IMAGE}"
+          kubectl -n cashcenter rollout status deployment/cashcenter --timeout=180s
+          kubectl -n cashcenter get pods -l app.kubernetes.io/name=cashcenter -o wide
