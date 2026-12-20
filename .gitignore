@@ -144,9 +144,6 @@ dmypy.json
 /staticfiles/
 django/staticfiles/
 django/staticfiles
-django/static/library/fonts
-django/static/library/vendor
-django/static/library/css/util.css
 
 # Media (if used)
 media/
