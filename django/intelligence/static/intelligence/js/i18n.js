@@ -468,16 +468,34 @@
         renderDashboardBilingual(currentLang);
 
         // 3. Render all declarative [data-en][data-hi] nodes
+        function stripMarkupToText(raw) {
+            var out = '';
+            var inTag = false;
+            for (var idx = 0; idx < raw.length; idx++) {
+                var ch = raw.charAt(idx);
+                if (ch === '<') {
+                    inTag = true;
+                } else if (ch === '>') {
+                    inTag = false;
+                } else if (!inTag) {
+                    out += ch;
+                }
+            }
+            return out;
+        }
+
         var declarativeNodes = document.querySelectorAll('[data-en][data-hi]');
         declarativeNodes.forEach(function (el) {
             var val = (currentLang === 'hi') ? el.getAttribute('data-hi') : el.getAttribute('data-en');
             if (val !== null && val !== undefined) {
                 if (val.indexOf('<') !== -1) {
                     if (window.DOMPurify && DOMPurify.sanitize) {
-                        el.innerHTML = DOMPurify.sanitize(val);
+                        el.innerHTML = DOMPurify.sanitize(val, {
+                            ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'span', 'br'],
+                            ALLOWED_ATTR: ['class']
+                        });
                     } else {
-                        var parsedDoc = new DOMParser().parseFromString(val, 'text/html');
-                        el.textContent = parsedDoc.body.textContent || '';
+                        el.textContent = stripMarkupToText(val);
                     }
                 } else {
                     el.textContent = val;
