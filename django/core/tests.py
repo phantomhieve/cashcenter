@@ -133,7 +133,8 @@ class PerfObservabilityTests(TestCase):
         fmt_cfg = settings.LOGGING["formatters"]["perf"]
         formatter = logging.Formatter(fmt=fmt_cfg["format"], datefmt=fmt_cfg["datefmt"])
         line = formatter.format(record)
-        token_re = re.compile(r'^(?:[a-zA-Z_][a-zA-Z0-9_]*=(?:"[^"\\]*"|[^\s"\\]+)\s*)+$')
+        pair = r'[a-zA-Z_][a-zA-Z0-9_]*=(?:"[^"\\]*"|[^\s"\\]+)'
+        token_re = re.compile(rf'^{pair}(?: +{pair})*$')
         self.assertRegex(line, token_re, f"Not pure logfmt: {line}")
         return line
 
